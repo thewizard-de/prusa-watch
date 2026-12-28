@@ -28,10 +28,10 @@ configuration:
     description: "Modell für die Prüfung jede Minute. claude-haiku-5-5 ist günstig und schnell."
   confirm_with_stronger_model:
     name: "Verdacht mit stärkerem Modell prüfen"
-    description: "An: Jede Warnung und jeder Fehler wird auf einem neuen Bild vom stärkeren Modell (confirm_model) nachgeprüft, dessen Urteil zählt. Weniger Fehlalarme, kostet nur bei Verdacht ein paar Cent. Aus: wie bisher prüft dasselbe Modell nur Fehler nach."
+    description: "An: Jede Warnung und jeder Fehler wird auf einem neuen Bild vom stärkeren Modell (confirm_model) nachgeprüft, dessen Urteil zählt. Eine unklare Warnung ohne konkreten Fehler erst, wenn die nächste Prüfung sie wiederholt. Weniger Fehlalarme, kostet nur bei Verdacht ein paar Cent. Aus: wie bisher prüft dasselbe Modell nur Fehler nach."
   confirm_model:
     name: "Stärkeres Modell"
-    description: "Modell für die Nachprüfung, z. B. claude-sonnet-5-5."
+    description: "Modell für die Nachprüfung, z. B. claude-sonnet-5-6."
   prompt_caching:
     name: "Prompt-Caching"
     description: "Speichert Anweisungen, Slicer-Vorschau und Layout-Bild während eines Drucks zwischen. Günstigere Prüfungen, gleiches Ergebnis."
@@ -74,6 +74,12 @@ configuration:
   confirm_failures:
     name: "Fehler bestätigen"
     description: "Jeder Fehler wird auf einem zweiten Bild nachgeprüft, bevor er zählt (gilt, wenn das stärkere Modell aus ist)."
+  instant_alert_confidence:
+    name: "Sofort-Alarm ab Sicherheit"
+    description: "Ein nachgeprüfter Fehler mit mindestens dieser Sicherheit (0,8 = 80 %) wird sofort gemeldet. Pause/Stopp braucht weiterhin mehrere Fehler. 0 = aus."
+  recheck_interval_s:
+    name: "Prüfabstand bei Verdacht (Sekunden)"
+    description: "Solange ein Fehler vermutet wird, prüft das stärkere Modell in diesem Abstand statt im normalen, höchstens 20-mal pro Druck. 0 = aus."
   warning_threshold:
     name: "Warnungen bis Alarm"
     description: "So viele verdächtige Urteile hintereinander schicken „bitte nachsehen“, nie eine Pause. 0 = aus."
@@ -85,7 +91,7 @@ configuration:
     description: "Zeigt der KI das Vorschaubild aus dem G-code."
   skip_preheat:
     name: "Aufheizen überspringen"
-    description: "Keine KI-Prüfung während des Aufheizens bei 0 %."
+    description: "Keine KI-Prüfung beim Aufheizen und Vermessen des Betts bei 0 %."
   alert_cooldown_min:
     name: "Alarm-Pause (Min.)"
     description: "Mindestabstand zwischen wiederholten Alarmen."

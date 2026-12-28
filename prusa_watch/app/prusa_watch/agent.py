@@ -10,9 +10,10 @@ from typing import Optional
 from . import camera, printers
 from .config import Config
 from . import __version__
-from .dataset import Dataset
+from .dataset import Dataset, is_flagged
 from .notify import EnergyMeter, HANotifier, HASensor, HECSender, prune_images
 from .prusalink import PrinterStatus, PrusaLink, thumbnail_ref
+from .usage import UsageLog, tokens
 from .vision import Verdict, VisionJudge, build_system_prompt
 from .watchdog import Watchdog
 
@@ -24,6 +25,9 @@ CONFIRM_DELAY_S = 4
 EXTRA_FRAME_DELAY_S = 3     # frames_per_check > 1: seconds between the frames of one check
 FAN_STOP_TICKS = 2          # hotend fan at 0 rpm with a hot nozzle for this many checks -> alert
 FAN_HOT_NOZZLE_C = 120
+OK_TO_CLEAR = 2             # "ok" verdicts in a row that end a failure suspicion
+RECHECK_MAX = 20            # fast re-checks by the stronger model per print (cost limit)
+VAGUE_ISSUES = {"none", "other"}    # a first warning without a concrete issue is looked at again before escalating
 
 # Push buttons (companion app); the HA automation in ha/ maps them to the label buttons.
 PUSH_ACTIONS = {
@@ -36,13 +40,17 @@ WEBUI_PORT = 8099          # must match ingress_port in config.yaml
 
 
 PREHEAT_MARGIN_C = 5
+STANDBY_NOZZLE_C = 175     # nozzle target while levelling the bed (170 C on the CORE One); no filament prints below it
 LAYOUT_MAX_Z = 5.0         # layout frame only from the first layers (Z is the nozzle height above the bed)
 
 
 def is_preheating(st: PrinterStatus) -> bool:
-    """Job started (progress 0) but nozzle or bed still more than PREHEAT_MARGIN_C below target."""
+    """Job started (progress 0) but not printing yet: nozzle or bed still more than PREHEAT_MARGIN_C below
+    target, or the nozzle target is only the standby temperature used while the bed is being levelled."""
     if st.progress not in (None, 0, 0.0):
         return False
+    if st.target_nozzle and st.target_nozzle <= STANDBY_NOZZLE_C:
+        return True
     for temp, target in ((st.temp_nozzle, st.target_nozzle), (st.temp_bed, st.target_bed)):
         if target and temp is not None and temp < target - PREHEAT_MARGIN_C:
             return True
@@ -92,7 +100,12 @@ class Agent:
         self.button_seen: dict[str, Optional[str]] = {}
         self.watchdog = Watchdog(cfg.failure_threshold, cfg.min_confidence,
                                  cfg.alert_cooldown_min * 60, cfg.auto_action, cfg.auto_action_threshold,
-                                 cfg.warning_threshold, cfg.action_issues)
+                                 cfg.warning_threshold, cfg.action_issues,
+                                 instant_confidence=cfg.instant_alert_confidence, ok_to_clear=OK_TO_CLEAR)
+        self.usage = UsageLog(cfg.usage_file)
+        self.recheck: Optional[str] = None              # next check comes early: "confirm" (failure) | "vague"
+        self.rechecks = 0                               # fast "confirm" checks used up in this print
+        self.vague_pending = False                      # the last check was a vague, not yet escalated warning
         self.stall: Optional[tuple] = None              # (progress, since) for the stalled-progress rule
         self.fan_stopped = 0
         self.rule_alerted: set = set()
@@ -294,6 +307,7 @@ class Agent:
         if now - self.last_beat < self.cfg.heartbeat_min * 60:
             return
         self.last_beat = now
+        self._publish_usage()                            # also brings the sensors back after a HA restart
         self._event("heartbeat", printer_state=self.prev_state, version=__version__,
                     provider=self.cfg.ai_provider, model=self.cfg.model_id,
                     streak=self.watchdog.streak, blind=self.blind_alerted,
@@ -308,6 +322,43 @@ class Agent:
             if f is not None:
                 frames.append(f)
         return frames
+
+    # ---------- token and cost counter ----------
+    def _count_usage(self, judge: VisionJudge, confirmation: bool = False) -> None:
+        try:
+            self.usage.add(dict(judge.last_usage), time.time(), self.watchdog.job_id, confirmation)
+        except Exception:                                # counting must never stop a check
+            log.exception("Usage counter failed")
+
+    def _publish_usage(self) -> None:
+        """sensor.prusa_watch_cost_print / _month / _total: cost in USD, tokens and checks as attributes."""
+        names = {"en": ("AI cost print", "AI cost month", "AI cost total"),
+                 "de": ("KI-Kosten Druck", "KI-Kosten Monat", "KI-Kosten gesamt")}[self.cfg.notify_language]
+        job = self.usage.last_job()
+        for suffix, name, b in (("cost_print", names[0], job), ("cost_month", names[1], self.usage.month(time.time())),
+                                ("cost_total", names[2], self.usage.total)):
+            if b is None:
+                continue
+            attrs = {k: v for k, v in b.items() if k != "cost_usd"}
+            if suffix == "cost_total":
+                attrs.update(state_class="total", since=self.usage.data["since"])
+            if not self.ha.publish_extra(suffix, round(b["cost_usd"], 4), tokens=tokens(b), **attrs,
+                                         friendly_name=f"Prusa Watch {name}", unit_of_measurement="USD",
+                                         device_class="monetary", icon="mdi:cash"):
+                return                                   # HA is away: don't wait for three timeouts
+
+    def _usage_line(self) -> str:
+        b = self.usage.last_job(self.watchdog.job_id) if self.watchdog.job_id is not None else None
+        if not b:
+            return ""
+        return (f"AI checks  : {b['checks']} (+{b['confirmations']} by the stronger model), "
+                f"{tokens(b) / 1e6:.2f} M tokens, ${b['cost_usd']:.2f}")
+
+    def next_interval(self) -> float:
+        """Seconds until the next check starts: shorter while something looks suspicious."""
+        if self.recheck and self.cfg.recheck_interval_s:
+            return min(self.cfg.recheck_interval_s, self.cfg.check_interval_s)
+        return self.cfg.check_interval_s
 
     def _confirm(self, first: Verdict, ref: Optional[Frame], context: list[str],
                  layout: Optional[bytes] = None) -> tuple[Verdict, dict]:
@@ -325,6 +376,7 @@ class Agent:
                                  f"{first.status}/{first.issue}: \"{first.description[:200]}\". "
                                  "Judge it independently."]),
             self.expected_jpeg, layout=layout, extra=self._extra_frames())
+        self._count_usage(judge, confirmation=True)
         info = {"confirm_status": second.status, "confirm_issue": second.issue,
                 "confirm_confidence": round(second.confidence, 2), "confirm_model": judge.model_id,
                 "confirm_cost_usd": judge.last_usage.get("cost_usd")}
@@ -479,6 +531,7 @@ class Agent:
     # ---------- main tick ----------
     def tick(self) -> None:
         now = time.time()
+        mode, self.recheck = self.recheck, None         # any early return goes back to the normal interval
         self._poll_label_buttons()
         try:
             st = self.printer.status()
@@ -505,6 +558,8 @@ class Agent:
             self.last_verdict = None
             self.energy.reset()
             self.stall, self.fan_stopped, self.rule_alerted = None, 0, set()
+            self.rechecks, self.vague_pending = 0, False
+            mode = None
 
         self._read_power(st, now)
         changed = st.state != self.prev_state
@@ -524,7 +579,8 @@ class Agent:
                             job_id=st.job_id if st.job_id is not None else self.watchdog.job_id)
             if self.cfg.notify_finished:
                 self._notify("[Prusa Watch] Print finished",
-                            self._status_body(st, extra=self._energy_line()), self._grab(),
+                            self._status_body(st, extra="\n".join(
+                                filter(None, (self._energy_line(), self._usage_line())))), self._grab(),
                             actions=self._push_actions("PRUSA_WATCH_MISSED"))
 
         self.prev_state = st.state
@@ -532,6 +588,8 @@ class Agent:
             # After a pause/attention the scene may have changed (filament swap, user at the printer):
             # start fresh instead of comparing against a stale reference frame.
             self.history.clear()
+            self.stall, self.fan_stopped = None, 0        # waiting for the user is not a stalled print
+            self.vague_pending = False
             self.printing_since, self.blind_alerted, self.preheating = None, False, False
             self.ha.publish(st.state.lower(), **self._ha_attrs(st))
             return
@@ -539,7 +597,7 @@ class Agent:
         if self.cfg.skip_preheat and is_preheating(st):
             # PRINTING also covers heating and bed levelling: nothing to see yet, so no AI call.
             if not self.preheating:
-                log.info("Preheating (nozzle %s/%s, bed %s/%s) - AI checks start when at temperature",
+                log.info("Preparing (nozzle %s/%s, bed %s/%s) - AI checks start when the print starts",
                          st.temp_nozzle, st.target_nozzle, st.temp_bed, st.target_bed)
                 self._event("state", st, previous_state=self.prev_state, phase="preheat")
             self.preheating = True
@@ -548,7 +606,7 @@ class Agent:
             return
         if self.preheating:
             self.preheating = False
-            log.info("At temperature - AI checks running")
+            log.info("Print starts - AI checks running")
         if self.printing_since is None:
             self.printing_since = now
         self._check_blind(st, now)
@@ -597,13 +655,19 @@ class Agent:
 
         extra = self._extra_frames()
         metrics["frames"] = 1 + len(extra)
+        # While a failure is suspected the stronger model looks directly, without the cheap check before it.
+        direct = mode == "confirm" and self.confirm_judge is not None
+        judge = self.confirm_judge if direct else self.judge
+        if direct:
+            self.rechecks += 1
+            metrics["recheck"] = self.rechecks
         try:
-            verdict = self.judge.assess(jpeg, ref.jpeg if ref else None, "\n".join(context), expected,
-                                        layout=layout, extra=extra)
+            verdict = judge.assess(jpeg, ref.jpeg if ref else None, "\n".join(context), expected,
+                                   layout=layout, extra=extra)
         except Exception as e:
-            log.warning("AI call failed (%s:%s): %s", self.cfg.ai_provider, self.cfg.model_id, e)
+            log.warning("AI call failed (%s:%s): %s", self.cfg.ai_provider, judge.model_id, e)
             self._event("error", st, component="ai", provider=self.cfg.ai_provider,
-                        model=self.cfg.model_id, error=str(e))
+                        model=judge.model_id, error=str(e))
             self.ha.publish("analysis_error", error=str(e), **self._ha_attrs(st))
             return
 
@@ -611,15 +675,27 @@ class Agent:
         if self.blind_alerted:
             log.info("Watchdog can see again")
             self.blind_alerted = False
-        usage = dict(self.judge.last_usage)
-        escalate = self.confirm_judge is not None and verdict.status in ("warning", "failure")
-        if escalate or (verdict.is_failure and self.cfg.confirm_failures):
+        usage = dict(judge.last_usage)
+        self._count_usage(judge, confirmation=direct)
+        confirmed = direct
+        if direct:
+            verdict = replace(verdict, checked_by=judge.model_id)
+        suspicious = verdict.status in ("warning", "failure")
+        vague = (self.confirm_judge is not None and not direct and verdict.status == "warning"
+                 and verdict.issue in VAGUE_ISSUES and not self.vague_pending and not self.watchdog.warn_streak
+                 and self.cfg.recheck_interval_s > 0)
+        self.vague_pending = vague
+        escalate = self.confirm_judge is not None and suspicious
+        if vague:
+            verdict = replace(verdict, pending=True, downgraded="vague warning, checked again shortly")
+        elif not direct and (escalate or (verdict.is_failure and self.cfg.confirm_failures)):
             try:
                 verdict, confirm = self._confirm(verdict, ref, context, layout)
             except Exception as e:                       # confirmation must never lose the first verdict
                 log.warning("Confirmation failed: %s", e)
                 confirm = {"confirm_status": "error", "confirm_error": str(e)[:200]}
             metrics.update(confirm)
+            confirmed = verdict.is_failure and confirm.get("confirm_status") == "failure"
             if self.confirm_judge is None:
                 for k in ("input_tokens", "output_tokens", "latency_ms", "cost_usd"):
                     if k in usage or k in self.judge.last_usage:
@@ -630,13 +706,13 @@ class Agent:
                  verdict.part_visible, verdict.description,
                  (f" [downgraded: {verdict.downgraded}]" if verdict.downgraded else "")
                  + (f" [checked by {verdict.checked_by}]" if verdict.checked_by and not verdict.downgraded else ""))
-        self._save(jpeg, flagged=verdict.status in ("warning", "failure"))
+        self._save(jpeg, flagged=is_flagged(verdict.as_dict()))
         self.last_check = {"t": now, "job_id": st.job_id, "current": jpeg,
                            "reference": ref.jpeg if ref else None, "context": "\n".join(context), "expected": expected,
                            "layout": layout, "verdict": verdict.as_dict(), "printer_model": self.printer_model}
         sample_id = self._save_sample()
 
-        decision = self.watchdog.observe(verdict, now)
+        decision = self.watchdog.observe(verdict, now, confirmed=confirmed)
         action_note = ""
         if decision.action and st.job_id is not None:
             if self.dry_run:
@@ -659,7 +735,7 @@ class Agent:
             else:
                 verb = {"pause": "PAUSED", "stop": "STOPPED"}.get(decision.action, "Possible failure")
                 subject = f"[Prusa Watch] {verb}: {issue}"
-                extra = (f"{self.watchdog.streak} consecutive failure verdicts.\n{action_note}").strip()
+                extra = (f"Failure verdicts so far: {self.watchdog.streak}.\n{action_note}").strip()
             self._notify(subject, self._status_body(st, verdict, extra), jpeg,
                          actions=self._push_actions("PRUSA_WATCH_CORRECT", "PRUSA_WATCH_FALSE_ALARM"))
 
@@ -676,7 +752,7 @@ class Agent:
                     alert=decision.alert, alert_reason=decision.reason,
                     action=decision.action, action_result=action_note or None, sample=sample_id,
                     has_expected=expected is not None,
-                    **metrics, **usage)
+                    model=judge.model_id, **metrics, **usage)
         self.ha.publish(
             verdict.status, issue=verdict.issue, confidence=round(verdict.confidence, 2),
             description=verdict.description, streak=self.watchdog.streak, part_visible=verdict.part_visible,
@@ -684,6 +760,14 @@ class Agent:
         )
         self.history.append(frame)
         self._prune(now)
+        self._publish_usage()
+        if self.cfg.recheck_interval_s and decision.action is None:
+            if verdict.pending:
+                self.recheck = "vague"
+            elif self.watchdog.wants_recheck and self.rechecks < RECHECK_MAX:
+                self.recheck = "confirm"
+                if self.confirm_judge is None:
+                    self.rechecks += 1
 
     def run(self, once: bool = False) -> None:
         log.info("Watching %s, camera %s, model %s, every %ss (auto_action=%s)",
@@ -716,4 +800,4 @@ class Agent:
                 log.exception("Heartbeat failed")
             if once:
                 return
-            time.sleep(max(1.0, self.cfg.check_interval_s - (time.monotonic() - started)))
+            time.sleep(max(1.0, self.next_interval() - (time.monotonic() - started)))

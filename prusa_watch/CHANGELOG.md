@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.0-ha (fork)
+- **Faster alerts.** A failure confirmed by the second look with at least `instant_alert_confidence` (0.8) alerts at
+  once instead of after `failure_threshold` checks, also when a "suspicious print" push came shortly before. While a
+  failure is suspected, the stronger model checks every `recheck_interval_s` (15 s, at most 20 times per print), so
+  a pause follows sooner. It takes two `ok` in a row to clear the failure streak; one stray `ok` used to be enough.
+- **Sonnet 5.6 as the stronger model** (`confirm_model` default `claude-sonnet-5-6`, same price as 5.5; 5.5 still
+  works). Opus 5.6 is supported too. Existing installations keep the model set in their options.
+- **Fix: false "Print progress stalled".** Time spent waiting for the user (ATTENTION, PAUSED) counted as a stall.
+- **Token and cost counter** per print, month and in total: `sensor.prusa_watch_cost_print` / `_month` / `_total`
+  and a line in "Print finished". Stored in `/data/usage.json`. Cache reads of Sonnet/Opus 5.5 priced at 0.05x.
+- **Fewer calls to the stronger model.** A vague first warning (issue `none`/`other`) is checked again by the cheap
+  model shortly after and escalated only when it is repeated. Such a pending warning is not counted and not kept as
+  a flagged sample.
+- **No checks while the bed is being levelled** (progress 0, nozzle target ≤ 175 °C). The empty bed caused false
+  suspicions and could become the layout reference.
+
 ## 0.11.1-ha (fork)
 - Fix: the very first press of a label button that had never been pressed (state `unknown`) was ignored as
   "first sight". Only the first poll after start and a return from `unavailable` are skipped now.

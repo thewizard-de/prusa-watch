@@ -18,6 +18,11 @@ TRUTHS = ("ok", "failure")
 FLAGGED = ("warning", "failure")
 
 
+def is_flagged(verdict: dict) -> bool:
+    """A warning or failure that counts (a pending vague warning does not)."""
+    return verdict.get("status") in FLAGGED and not verdict.get("pending")
+
+
 class Dataset:
     def __init__(self, root: str, ok_every: int = 10, max_samples: int = 2000):
         self.root = root
@@ -31,7 +36,7 @@ class Dataset:
              verdict: dict, model: str, force: bool = False, expected: Optional[bytes] = None,
              layout: Optional[bytes] = None, printer_model: Optional[str] = None) -> Optional[str]:
         """Store a sample. Flagged verdicts are always kept, 'ok' ones 1 in ok_every (or when forced)."""
-        flagged = verdict.get("status") in FLAGGED
+        flagged = is_flagged(verdict)
         if not (flagged or force):
             self._ok_counter += 1
             if self._ok_counter % self.ok_every:
@@ -99,7 +104,7 @@ class Dataset:
             m = self.get(sid)
             if m is None:
                 continue
-            flagged = m["verdict"].get("status") in FLAGGED
+            flagged = is_flagged(m["verdict"])
             if (filt == "unlabelled" and m["label"] is not None) or \
                (filt == "flagged" and not flagged) or \
                (filt == "labelled" and m["label"] is None):
@@ -112,7 +117,7 @@ class Dataset:
     def latest(self, flagged_only: bool) -> Optional[dict]:
         for sid in self.ids():
             m = self.get(sid)
-            if m and (not flagged_only or m["verdict"].get("status") in FLAGGED):
+            if m and (not flagged_only or is_flagged(m["verdict"])):
                 return m
         return None
 
@@ -123,7 +128,7 @@ class Dataset:
             if not m:
                 continue
             s["samples"] += 1
-            s["flagged"] += m["verdict"].get("status") in FLAGGED
+            s["flagged"] += is_flagged(m["verdict"])
             if m["label"]:
                 s["labelled"] += 1
                 s["truth_failure"] += m["label"]["truth"] == "failure"
@@ -148,7 +153,7 @@ class Dataset:
             return
         oldest_first = list(reversed(ids))
         metas = [(sid, self.get(sid)) for sid in oldest_first]
-        order = [sid for sid, m in metas if m and m["label"] is None and m["verdict"].get("status") not in FLAGGED] + \
-                [sid for sid, m in metas if m and m["label"] is None and m["verdict"].get("status") in FLAGGED]
+        order = [sid for sid, m in metas if m and m["label"] is None and not is_flagged(m["verdict"])] + \
+                [sid for sid, m in metas if m and m["label"] is None and is_flagged(m["verdict"])]
         for sid in order[:excess]:
             shutil.rmtree(os.path.join(self.root, sid), ignore_errors=True)

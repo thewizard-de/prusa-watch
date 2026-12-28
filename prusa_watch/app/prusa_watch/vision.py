@@ -124,6 +124,7 @@ class Verdict:
     evidence: str = ""
     downgraded: Optional[str] = None     # why a guard rule softened the model's verdict
     checked_by: Optional[str] = None     # model that confirmed/cleared it (confirm_with_stronger_model)
+    pending: bool = False                # vague first warning: not counted, the next check decides
 
     @property
     def is_failure(self) -> bool:
@@ -201,18 +202,25 @@ def _image_block(jpeg: bytes) -> dict:
 PRICES = {
     "claude-haiku-5-5": (0.10, 0.50),                               # Claude API, prompts < 100k tokens
     "claude-haiku-4-5": (1.00, 5.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
     "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-opus-5-6": (4.00, 20.00),
     "claude-opus-5-5": (4.00, 20.00),
 }
 CACHE_WRITE_FACTOR = 1.25      # 5-minute cache write, relative to the input price
-CACHE_READ_FACTOR = 0.10       # cache read, relative to the input price (approximate)
+CACHE_READ_FACTOR = 0.10       # cache read, relative to the input price
+# models with cheaper cache reads
+CACHE_READ_FACTORS = {"claude-sonnet-5-6": 0.05, "claude-sonnet-5-5": 0.05, "claude-opus-5-6": 0.05,
+                      "claude-opus-5-5": 0.05}
 
 # Newer models reject a forced tool_choice (400): they get tool_choice auto + strict tool + the prompt's
 # instruction to call report_assessment, and one retry when no call came back.
-NO_FORCED_TOOL_PREFIXES = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5-2",
+NO_FORCED_TOOL_PREFIXES = ("claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5",
+                           "claude-fable-5-1", "claude-fable-5-2",
                            "claude-mythos-5-1", "claude-mythos-5-2")
 # Models that get server-side refusal fallbacks (beta) - the API re-runs a declined request on another model.
-FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-fable-5-1")
+FALLBACK_MODELS = ("claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5",
+                   "claude-fable-5-2", "claude-fable-5-1")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
@@ -243,7 +251,8 @@ def cost_usd(model_id: str, input_tokens: int, output_tokens: int,
         return None
     p_in, p_out = price[0] / 1e6, price[1] / 1e6
     return round(input_tokens * p_in + cache_write * p_in * CACHE_WRITE_FACTOR
-                 + cache_read * p_in * CACHE_READ_FACTOR + output_tokens * p_out, 6)
+                 + cache_read * p_in * CACHE_READ_FACTORS.get(model_id, CACHE_READ_FACTOR)
+                 + output_tokens * p_out, 6)
 
 
 def _cached(block: dict) -> dict:
@@ -340,6 +349,9 @@ class VisionJudge:
             if response.stop_reason == "refusal":
                 verdict = Verdict("warning", "other", 0.0, "Model declined to assess this frame.")
                 break
+            if response.stop_reason == "schema_enforcement_failed":     # 5.6 models: discard the reply and ask again
+                verdict = Verdict("warning", "other", 0.0, "Unparseable model reply: schema enforcement failed")
+                continue
             if any(getattr(b, "type", None) == "tool_use" for b in response.content) or self.forced_tool:
                 verdict = parse_verdict(response.content)
                 break

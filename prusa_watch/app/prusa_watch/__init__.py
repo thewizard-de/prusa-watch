@@ -1,3 +1,3 @@
 """Prusa Watch - camera + telemetry print-failure watchdog."""
 
-__version__ = "0.11.1-ha"
+__version__ = "0.12.0-ha"

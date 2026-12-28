@@ -28,10 +28,10 @@ configuration:
     description: "Model for the check every minute. claude-haiku-5-5 is cheap and fast."
   confirm_with_stronger_model:
     name: "Confirm suspicion with a stronger model"
-    description: "On: every warning or failure is checked again on a fresh frame by the stronger model (confirm_model); its verdict counts. Fewer false alarms, a few cents per suspicion. Off: the same model re-checks only failures."
+    description: "On: every warning or failure is checked again on a fresh frame by the stronger model (confirm_model); its verdict counts. A vague warning without a concrete issue only when the next check repeats it. Fewer false alarms, a few cents per suspicion. Off: the same model re-checks only failures."
   confirm_model:
     name: "Stronger model"
-    description: "Model for the confirmation, e.g. claude-sonnet-5-5."
+    description: "Model for the confirmation, e.g. claude-sonnet-5-6."
   prompt_caching:
     name: "Prompt caching"
     description: "Caches the instructions, slicer preview and layout frame during a print. Cheaper checks, same result."
@@ -74,6 +74,12 @@ configuration:
   confirm_failures:
     name: "Confirm failures"
     description: "Re-check every failure on a second frame before it counts (used when the stronger model is off)."
+  instant_alert_confidence:
+    name: "Instant alert from confidence"
+    description: "A confirmed failure with at least this confidence (0.8 = 80 %) alerts at once. Pause/stop still needs several failures. 0 = off."
+  recheck_interval_s:
+    name: "Check interval on suspicion (seconds)"
+    description: "While a failure is suspected the stronger model checks at this interval instead of the normal one, at most 20 times per print. 0 = off."
   warning_threshold:
     name: "Warnings before alarm"
     description: "This many suspicious verdicts in a row send a 'please look' alert, never a pause. 0 = off."
@@ -85,7 +91,7 @@ configuration:
     description: "Shows the AI the preview image from the G-code."
   skip_preheat:
     name: "Skip preheating"
-    description: "No AI checks while heating up at 0 %."
+    description: "No AI checks while heating up and levelling the bed at 0 %."
   alert_cooldown_min:
     name: "Alarm pause (min)"
     description: "Minimum minutes between repeated alerts."

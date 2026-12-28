@@ -141,25 +141,35 @@ class HECSender:
 class HASensor:
     """Publishes sensor.prusa_watch via the Supervisor proxy (only inside the add-on)."""
 
-    URL = "http://supervisor/core/api/states/sensor.prusa_watch"
+    STATES = "http://supervisor/core/api/states/"
+    URL = STATES + "sensor.prusa_watch"
 
     def __init__(self, enabled: bool):
         self.token = os.environ.get("SUPERVISOR_TOKEN")
         self.enabled = enabled and bool(self.token)
 
     def publish(self, state: str, **attributes) -> None:
-        if not self.enabled:
-            return
         attributes.setdefault("friendly_name", "Prusa Watch")
         attributes.setdefault("icon", "mdi:printer-3d-nozzle-alert")
+        self._post(self.URL, state, attributes)
+
+    def publish_extra(self, suffix: str, state, **attributes) -> bool:
+        """A second sensor next to the main one: sensor.prusa_watch_<suffix>. False when HA did not take it."""
+        return self._post(f"{self.URL}_{suffix}", state, attributes)
+
+    def _post(self, url: str, state, attributes: dict) -> bool:
+        if not self.enabled:
+            return False
         try:
             requests.post(
-                self.URL, timeout=5,
+                url, timeout=5,
                 headers={"Authorization": f"Bearer {self.token}"},
                 json={"state": state, "attributes": attributes},
             ).raise_for_status()
+            return True
         except requests.RequestException as e:
             log.warning("Could not update Home Assistant sensor: %s", e)
+            return False
 
     def read_state(self, entity_id: str) -> Optional[str]:
         """Raw state string of another HA entity, None if it doesn't exist or HA is unreachable."""

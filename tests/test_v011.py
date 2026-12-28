@@ -31,7 +31,7 @@ class EscalationTest(unittest.TestCase):
     def test_warning_cleared_by_stronger_model(self, _g, _t):
         a = escalating_agent()
         a.printer.status.return_value = PrinterStatus("PRINTING", job_id=3, axis_z=2.0, progress=10)
-        a.judge.assess.return_value = WARN
+        a.judge.assess.return_value = Verdict("warning", "stringing", 0.4, "strands", part_visible="partly")
         a.confirm_judge.assess.return_value = OK
         a.tick()
         v = a.last_verdict
